@@ -20,6 +20,7 @@ public class HudBuildUi
     GameObject buildRoot;
     GameObject platformRow;
     Text platformText;
+    Text placementWarning;
     Transform turretListContent;
     readonly List<Text> turretLabels = new List<Text>();
     readonly List<Image> turretImages = new List<Image>();
@@ -31,6 +32,10 @@ public class HudBuildUi
     int lastStoredCount = -1;
     bool lastTurretCap;
     bool lastOpen;
+    int lastDisplayedTurrets = -1;
+    int lastDisplayedTurretCap;
+    bool lastPrepPhase;
+    GameObject lastDraggingPrefab;
     GameObject inspectRoot;
     Text inspectTitle;
     Text inspectAmmo;
@@ -83,19 +88,25 @@ public class HudBuildUi
         if (open != lastOpen)
         {
             lastStoredCount = -1;
+            lastDisplayedTurrets = -1;
             lastTurretCap = false;
             lastOpen = open;
         }
-        toggleText.text = open ? "건설 모드  Tab 닫기" : "Tab  건설 메뉴 열기";
+        toggleText.text = open ? "Tab 닫기  ·  휠 누르고 시점 이동" : "Tab  건설 메뉴 열기";
         SetActive(buildRoot, open);
         SetActive(storageRoot, open);
         SetActive(skipRoot, open && placer.IsPrepPhase);
+        bool showWarning = open && placer.IsDragging && !string.IsNullOrEmpty(placer.PlacementBlockReason);
+        SetActive(placementWarning.gameObject, showWarning);
+        if (showWarning) placementWarning.text = placer.PlacementBlockReason;
 
         if (open)
         {
-            RefreshPlatform();
-            RefreshTurretRows();
-            RefreshStorage();
+            placer.GetPlacementCounts(out int platforms, out int turrets);
+            int turretCap = placer.TurretMaxCount;
+            RefreshPlatform(platforms);
+            RefreshTurretRows(turrets, turretCap);
+            RefreshStorage(turrets >= turretCap);
         }
 
         RefreshInspect();
@@ -145,6 +156,13 @@ public class HudBuildUi
                 placer.RequestPlatformPlace();
             }
         });
+
+        placementWarning = UiFont.AddText(buildRt, "PlacementWarning", "", 17, TextAnchor.MiddleCenter,
+            new Color(1f, .72f, .67f), UiType.BodyBold);
+        placementWarning.raycastTarget = false;
+        placementWarning.horizontalOverflow = HorizontalWrapMode.Wrap;
+        placementWarning.gameObject.AddComponent<LayoutElement>().preferredHeight = 52f;
+        placementWarning.gameObject.SetActive(false);
 
         Image listFrame = UiFont.AddImage(buildRt, "TurretList", UiSkin.Navy);
         LayoutElement listLayout = listFrame.gameObject.AddComponent<LayoutElement>();
@@ -312,7 +330,7 @@ public class HudBuildUi
         }
     }
 
-    void RefreshPlatform()
+    void RefreshPlatform(int count)
     {
         if (platformRow == null)
             return;
@@ -321,7 +339,6 @@ public class HudBuildUi
         if (!platformRow.activeSelf)
             return;
 
-        int count = placer.PlatformCount;
         int max = placer.PlatformMaxCount;
         if (placer.IsDraggingPlatform)
             platformText.text = "배치 중...  우클릭 취소  " + count + "/" + max;
@@ -334,19 +351,29 @@ public class HudBuildUi
             : (full ? new Color(0.18f, 0.19f, 0.22f, 1f) : rowColor);
     }
 
-    void RefreshTurretRows()
+    void RefreshTurretRows(int count, int cap)
     {
+        bool prep = placer.IsPrepPhase;
+        GameObject draggingPrefab = placer.IsDragging ? placer.DraggingPrefab : null;
+        if (count == lastDisplayedTurrets && cap == lastDisplayedTurretCap
+            && prep == lastPrepPhase && draggingPrefab == lastDraggingPrefab)
+            return;
+
+        lastDisplayedTurrets = count;
+        lastDisplayedTurretCap = cap;
+        lastPrepPhase = prep;
+        lastDraggingPrefab = draggingPrefab;
+        bool full = count >= cap;
         for (int i = 0; i < turretEntries.Count; i++)
         {
             TurretBuildOption option = turretEntries[i];
-            bool dragging = placer.IsDragging && placer.DraggingPrefab == option.prefab;
-            bool full = placer.IsTurretCapReached;
+            bool dragging = draggingPrefab != null && draggingPrefab == option.prefab;
             string label;
             if (dragging)
                 label = "배치 중...";
             else if (full)
-                label = option.Label + "\n최대 배치  " + placer.TurretCount + "/" + placer.TurretMaxCount;
-            else if (placer.IsPrepPhase)
+                label = option.Label + "\n최대 배치  " + count + "/" + cap;
+            else if (prep)
                 label = option.Label + "\n$" + option.cost;
             else
                 label = option.Label + "\n$" + option.cost + "  건설 " + option.buildTime.ToString("0.#") + "초";
@@ -357,11 +384,10 @@ public class HudBuildUi
         }
     }
 
-    void RefreshStorage()
+    void RefreshStorage(bool full)
     {
         IReadOnlyList<StoredTurret> stored = placer.Stored;
         int count = stored != null ? stored.Count : 0;
-        bool full = placer.IsTurretCapReached;
         if (count == lastStoredCount && full == lastTurretCap)
             return;
 

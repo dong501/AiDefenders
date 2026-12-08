@@ -14,13 +14,22 @@ public class TurretPlacementRules : MonoBehaviour
     public static bool Allows(RaycastHit hit, Vector3 extents)
     {
         if (hit.collider == null) return false;
-        var scene = hit.collider.gameObject.scene;
-        TurretPlacementRules rules = null;
+        return Allows(hit, extents, FindForScene(hit.collider.gameObject.scene));
+    }
+
+    public static TurretPlacementRules FindForScene(UnityEngine.SceneManagement.Scene scene)
+    {
         foreach (var root in scene.GetRootGameObjects())
         {
-            rules = root.GetComponentInChildren<TurretPlacementRules>();
-            if (rules != null) break;
+            var rules = root.GetComponentInChildren<TurretPlacementRules>();
+            if (rules != null) return rules;
         }
+        return null;
+    }
+
+    public static bool Allows(RaycastHit hit, Vector3 extents, TurretPlacementRules rules)
+    {
+        if (hit.collider == null) return false;
         if (rules != null && rules.canyonTerrain != null)
         {
             if (hit.collider != rules.canyonTerrain.GetComponent<TerrainCollider>()

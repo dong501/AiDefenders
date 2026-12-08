@@ -50,9 +50,14 @@ public class CCTVDroneController : MonoBehaviour
     float pitch;
     int zoomLevel;
     bool flying;
+    bool buildMenuOpen;
+    bool buildLookHeld;
+    int buildCameraChangedFrame = -1;
     AudioSource flightSource;
     float currentPitch;
     float currentVolume;
+    int floorMask;
+    int solidMask;
 
     void Awake()
     {
@@ -89,6 +94,11 @@ public class CCTVDroneController : MonoBehaviour
             moveLimit = FindFirstObjectByType<CCTVMoveLimit>();
         if (buildPlacer == null)
             buildPlacer = FindFirstObjectByType<TurretPlatformPlacer>();
+
+        floorMask = CombatCollision.GroundMaskOrOverride(groundMask);
+        solidMask = floorMask | LayerMask.GetMask("Default", "Ignore Raycast", "Turret");
+        if (moveLimit != null)
+            CCTVFlightObstacles.AddMissing(gameObject.scene, moveLimit.Volume, solidMask);
 
         if (waveDirector != null)
         {
@@ -131,11 +141,11 @@ public class CCTVDroneController : MonoBehaviour
     void SetFlying(bool enabled)
     {
         flying = enabled;
+        if (!body.isKinematic) body.linearVelocity = Vector3.zero;
         body.isKinematic = !enabled;
-        body.linearVelocity = Vector3.zero;
 
         SetVisible(enabled);
-        SetCursorLocked(enabled);
+        SetCursorLocked(enabled && !buildMenuOpen);
 
         if (!enabled)
         {
@@ -150,7 +160,16 @@ public class CCTVDroneController : MonoBehaviour
         ApplyZoom();
     }
 
-    void Update()
+    public void SetBuildMenuOpen(bool open)
+    {
+        if (buildMenuOpen == open) return;
+        buildMenuOpen = open;
+        buildLookHeld = false;
+        buildCameraChangedFrame = Time.frameCount;
+        if (flying) SetCursorLocked(!open);
+    }
+
+    void LateUpdate()
     {
         if (BattlePauseMenu.IsPaused)
             return;
@@ -162,10 +181,17 @@ public class CCTVDroneController : MonoBehaviour
         if (buildPlacer == null)
             buildPlacer = FindFirstObjectByType<TurretPlatformPlacer>();
 
-        bool blockLook = buildPlacer != null && buildPlacer.BlocksPlayerLook;
-        SetCursorLocked(!blockLook);
+        bool menuOpen = buildPlacer != null && buildPlacer.BlocksPlayerLook;
+        SetBuildMenuOpen(menuOpen);
+        bool lookHeld = menuOpen && !buildPlacer.IsDragging && IsMiddleMouseHeld();
+        if (buildLookHeld != lookHeld)
+        {
+            buildLookHeld = lookHeld;
+            buildCameraChangedFrame = Time.frameCount;
+        }
+        SetCursorLocked(!menuOpen || lookHeld);
 
-        if (blockLook)
+        if ((menuOpen && !lookHeld) || Time.frameCount == buildCameraChangedFrame)
             return;
 
         ReadLook(out float mouseX, out float mouseY);
@@ -173,7 +199,16 @@ public class CCTVDroneController : MonoBehaviour
         pitch = Mathf.Clamp(pitch - mouseY * mouseSensitivity * GameAudioSettings.LookSensitivity, minPitch, maxPitch);
         transform.rotation = Quaternion.Euler(pitch, yaw, 0f);
 
-        UpdateZoom();
+        if (!menuOpen) UpdateZoom();
+    }
+
+    static bool IsMiddleMouseHeld()
+    {
+#if ENABLE_INPUT_SYSTEM
+        Mouse mouse = Mouse.current;
+        if (mouse != null) return mouse.middleButton.isPressed;
+#endif
+        return Input.GetMouseButton(2);
     }
 
     void UpdateZoom()
@@ -335,9 +370,6 @@ public class CCTVDroneController : MonoBehaviour
 
     Vector3 ConstrainToWorld(Vector3 velocity, float step)
     {
-        int floorMask = CombatCollision.GroundMaskOrOverride(groundMask);
-        // Extra building colliders use Ignore Raycast so ordinary gameplay raycasts skip them.
-        int solidMask = floorMask | LayerMask.GetMask("Default", "Ignore Raycast");
         PhysicsScene physics = gameObject.scene.GetPhysicsScene();
         float radius = FlightCollisionRadius();
         float skin = Mathf.Max(0.01f, skinWidth);

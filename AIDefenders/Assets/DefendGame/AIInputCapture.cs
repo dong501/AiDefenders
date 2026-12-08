@@ -17,12 +17,17 @@ public class AIInputCapture : MonoBehaviour
 
     Texture2D screenTexture;
     int nextIndex;
+    bool sending;
+    int overlayMask;
 
     public Action<DetectionResponse, Camera> OnDetectionReceived;
 
     void Awake()
     {
         EnsureLegacyCamera();
+        overlayMask = LayerMask.GetMask("BuildOverlay");
+        foreach (Camera camera in cameras ?? Array.Empty<Camera>())
+            UseManualRendering(camera);
     }
 
     void Start()
@@ -39,6 +44,11 @@ public class AIInputCapture : MonoBehaviour
                 false
             );
         }
+    }
+
+    void OnDestroy()
+    {
+        if (screenTexture != null) Destroy(screenTexture);
     }
 
     public void RegisterCamera(Camera camera)
@@ -58,6 +68,7 @@ public class AIInputCapture : MonoBehaviour
 
         Array.Resize(ref cameras, cameras.Length + 1);
         cameras[cameras.Length - 1] = camera;
+        UseManualRendering(camera);
     }
 
     public void UnregisterCamera(Camera camera)
@@ -87,7 +98,7 @@ public class AIInputCapture : MonoBehaviour
 
     void CaptureAndSend()
     {
-        if (renderTexture == null)
+        if (renderTexture == null || sending)
             return;
 
         Camera camera = NextCamera();
@@ -105,25 +116,34 @@ public class AIInputCapture : MonoBehaviour
         }
 
         RenderTexture previousTarget = camera.targetTexture;
-        bool wasEnabled = camera.enabled;
-        camera.enabled = true;
-        camera.targetTexture = renderTexture;
-        camera.Render();
-
         RenderTexture currentRT = RenderTexture.active;
-        RenderTexture.active = renderTexture;
-        screenTexture.ReadPixels(
-            new Rect(0, 0, renderTexture.width, renderTexture.height),
-            0,
-            0
-        );
-        screenTexture.Apply();
-        RenderTexture.active = currentRT;
-        camera.targetTexture = previousTarget;
-        camera.enabled = wasEnabled;
+        int previousMask = camera.cullingMask;
+        try
+        {
+            camera.targetTexture = renderTexture;
+            camera.cullingMask &= ~overlayMask;
+            camera.Render();
+            RenderTexture.active = renderTexture;
+            screenTexture.ReadPixels(new Rect(0, 0, renderTexture.width, renderTexture.height), 0, 0, false);
+        }
+        finally
+        {
+            RenderTexture.active = currentRT;
+            camera.targetTexture = previousTarget;
+            camera.cullingMask = previousMask;
+        }
 
         byte[] bytes = screenTexture.EncodeToJPG(70);
+        sending = true;
         StartCoroutine(SendImage(bytes, camera));
+    }
+
+    static void UseManualRendering(Camera camera)
+    {
+        // Screen cameras keep rendering normally. Camera.Render works on disabled
+        // offscreen cameras, so their target is updated only for scheduled captures.
+        if (camera != null && camera.targetTexture != null)
+            camera.enabled = false;
     }
 
     IEnumerator SendImage(byte[] imageBytes, Camera sourceCamera)
@@ -132,37 +152,41 @@ public class AIInputCapture : MonoBehaviour
         form.AddBinaryData(
             "file",
             imageBytes,
-            "capture.png",
-            "image/png"
+            "capture.jpg",
+            "image/jpeg"
         );
 
-        UnityWebRequest www = UnityWebRequest.Post(
-            "http://127.0.0.1:8000/upload",
-            form
-        );
-
-        float sentAt = Time.realtimeSinceStartup;
-        yield return www.SendWebRequest();
-        float elapsedMs = (Time.realtimeSinceStartup - sentAt) * 1000f;
-
-        if (logInferenceTime)
+        using UnityWebRequest www = UnityWebRequest.Post("http://127.0.0.1:8000/upload", form);
+        www.timeout = 10;
+        try
         {
+            float sentAt = Time.realtimeSinceStartup;
+            yield return www.SendWebRequest();
+            float elapsedMs = (Time.realtimeSinceStartup - sentAt) * 1000f;
+
+            if (logInferenceTime)
+            {
+                if (www.result == UnityWebRequest.Result.Success)
+                    Debug.Log($"CCTV 추론 왕복 {elapsedMs:0.0} ms");
+                else
+                    Debug.LogWarning($"CCTV 추론 실패 {elapsedMs:0.0} ms  {www.error}");
+            }
+
             if (www.result == UnityWebRequest.Result.Success)
-                Debug.Log($"CCTV 추론 왕복 {elapsedMs:0.0} ms");
-            else
-                Debug.LogWarning($"CCTV 추론 실패 {elapsedMs:0.0} ms  {www.error}");
+            {
+                string json = www.downloadHandler.text;
+                DetectionResponse response = JsonUtility.FromJson<DetectionResponse>(json);
+                if (response != null)
+                    OnDetectionReceived?.Invoke(response, sourceCamera);
+            }
+            else if (!logInferenceTime)
+            {
+                Debug.LogError(www.error);
+            }
         }
-
-        if (www.result == UnityWebRequest.Result.Success)
+        finally
         {
-            string json = www.downloadHandler.text;
-            DetectionResponse response = JsonUtility.FromJson<DetectionResponse>(json);
-            if (response != null)
-                OnDetectionReceived?.Invoke(response, sourceCamera);
-        }
-        else if (!logInferenceTime)
-        {
-            Debug.LogError(www.error);
+            sending = false;
         }
     }
 

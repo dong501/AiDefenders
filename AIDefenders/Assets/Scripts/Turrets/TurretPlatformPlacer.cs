@@ -8,6 +8,8 @@ using UnityEngine.InputSystem;
 
 public class TurretPlatformPlacer : MonoBehaviour
 {
+    const string CityRoadBlocked = "몹 이동 도로에는 설치할 수 없습니다.";
+
     public GameObject platformPrefab;
     public TurretBuildOption[] turretOptions;
     public LayerMask groundMask;
@@ -40,6 +42,7 @@ public class TurretPlatformPlacer : MonoBehaviour
     readonly List<StoredTurret> storedTurrets = new List<StoredTurret>();
     readonly List<RaycastResult> uiRaycasts = new List<RaycastResult>();
     readonly List<Collider> buildZoneColliders = new List<Collider>();
+    bool buildZonesCached;
     bool combatBuildOpen;
     TurretController selectedTurret;
     TurretPlatform selectedPlatform;
@@ -49,6 +52,11 @@ public class TurretPlatformPlacer : MonoBehaviour
     Color invalidColor = new Color(0.9f, 0.25f, 0.2f, 1f);
     Color highlightColor = new Color(1f, 0.82f, 0.22f, 1f);
     readonly TurretRangeRing rangeRing = new TurretRangeRing();
+    readonly TurretGroundOverlay groundOverlay = new TurretGroundOverlay();
+    readonly Collider[] buildZoneHits = new Collider[64];
+    CityTurretRoads cityRoads;
+
+    public string PlacementBlockReason { get; private set; }
 
     public bool BlocksPlayerLook
     {
@@ -149,6 +157,7 @@ public class TurretPlatformPlacer : MonoBehaviour
             Debug.LogWarning("TurretPlatformPlacer: Platform Prefab이 비어 있습니다.");
 
         RefreshBuildZoneCache();
+        cityRoads = new CityTurretRoads(gameObject.scene);
 
         if (waveDirector != null)
         {
@@ -167,6 +176,11 @@ public class TurretPlatformPlacer : MonoBehaviour
 
         waveDirector.OnPrepStarted -= HandlePrepStarted;
         waveDirector.OnWaveStarted -= HandleWaveStarted;
+    }
+
+    void OnDisable()
+    {
+        groundOverlay.Dispose(this);
     }
 
     void HandlePrepStarted(int waveIndex, float duration)
@@ -191,6 +205,7 @@ public class TurretPlatformPlacer : MonoBehaviour
             drone = FindFirstObjectByType<CCTVDroneController>();
 
         HandleCombatBuildToggle();
+        groundOverlay.SetVisible(this, ShowBuildUi);
 
         if (!ShowBuildUi)
         {
@@ -246,6 +261,8 @@ public class TurretPlatformPlacer : MonoBehaviour
             return;
 
         combatBuildOpen = !combatBuildOpen;
+        if (drone == null) drone = FindFirstObjectByType<CCTVDroneController>();
+        if (drone != null) drone.SetBuildMenuOpen(combatBuildOpen);
         ClearSelection();
         CancelPlace();
     }
@@ -435,7 +452,7 @@ public class TurretPlatformPlacer : MonoBehaviour
 
         if (!TryRaycastGround(out RaycastHit hit, skipPlatforms: true))
         {
-            SetGhostInvalidHidden();
+            SetGhostInvalidHidden("설치할 지면을 가리키세요.");
             return;
         }
 
@@ -444,11 +461,20 @@ public class TurretPlatformPlacer : MonoBehaviour
         ghost.transform.SetParent(null);
         ghost.transform.position = pos;
         ghost.transform.rotation = Quaternion.identity;
-        canPlace = TurretPlacementRules.Allows(hit, GetPlaceExtents()) && !IsOccupied(pos, ghost.transform.rotation)
-            && CanAfford(GetPlatformCost())
-            && CountPlatforms() < PlatformMaxCount
-            && IsInsideBuildZone(pos, ghost.transform.rotation);
-        TintGhost(canPlace ? validColor : invalidColor);
+        string reason = null;
+        if (IsOnCityRoad(hit.point))
+            reason = CityRoadBlocked;
+        else if (!TurretPlacementRules.Allows(hit, GetPlaceExtents()))
+            reason = "경사가 급하거나 플랫폼을 받칠 지면이 부족합니다.";
+        else if (IsOccupied(pos, ghost.transform.rotation))
+            reason = "이미 플랫폼이 설치된 위치입니다.";
+        else if (!IsInsideBuildZone(pos, ghost.transform.rotation))
+            reason = "설치 가능 구역 밖입니다.";
+        else if (!CanAfford(GetPlatformCost()))
+            reason = "설치 자금이 부족합니다.";
+        else if (CountPlatforms() >= PlatformMaxCount)
+            reason = "플랫폼 설치 한도에 도달했습니다.";
+        ShowPlacementFeedback(reason);
     }
 
     void UpdateTurretGhost()
@@ -469,8 +495,12 @@ public class TurretPlatformPlacer : MonoBehaviour
             ghost.transform.SetParent(null);
             ghost.transform.position = hoverPlatform.GetMountPosition();
             ghost.transform.rotation = hoverPlatform.transform.rotation;
-            canPlace = hoverPlatform.IsEmpty && CanAfford(pendingTurretCost) && !IsTurretCapReached;
-            TintGhost(canPlace ? validColor : invalidColor);
+            string reason = IsOnCityRoad(hoverPlatform.transform.position - Vector3.up * placeHeightOffset)
+                ? CityRoadBlocked
+                : !hoverPlatform.IsEmpty ? "이미 포탑이 설치된 플랫폼입니다."
+                : !CanAfford(pendingTurretCost) ? "설치 자금이 부족합니다."
+                : IsTurretCapReached ? "포탑 설치 한도에 도달했습니다." : null;
+            ShowPlacementFeedback(reason);
             return;
         }
 
@@ -480,19 +510,26 @@ public class TurretPlatformPlacer : MonoBehaviour
             ghost.transform.SetParent(null);
             ghost.transform.position = hit.point + Vector3.up * placeHeightOffset;
             ghost.transform.rotation = Quaternion.identity;
+            ShowPlacementFeedback(IsOnCityRoad(hit.point) ? CityRoadBlocked : "포탑은 빈 플랫폼 위에 설치할 수 있습니다.");
         }
         else
         {
-            ghost.SetActive(false);
+            SetGhostInvalidHidden("포탑을 설치할 빈 플랫폼을 가리키세요.");
         }
 
-        canPlace = false;
-        TintGhost(invalidColor);
     }
 
-    void SetGhostInvalidHidden()
+    void ShowPlacementFeedback(string reason)
+    {
+        PlacementBlockReason = reason;
+        canPlace = reason == null;
+        TintGhost(canPlace ? validColor : invalidColor);
+    }
+
+    void SetGhostInvalidHidden(string reason = null)
     {
         canPlace = false;
+        PlacementBlockReason = reason;
         hoverPlatform = null;
         if (ghost != null)
             ghost.SetActive(false);
@@ -516,6 +553,7 @@ public class TurretPlatformPlacer : MonoBehaviour
         Quaternion rot = ghost.transform.rotation;
         int cost = GetPlatformCost();
         if (CountPlatforms() >= PlatformMaxCount
+            || IsOnCityRoad(pos - Vector3.up * placeHeightOffset)
             || !IsInsideBuildZone(pos, rot)
             || !TrySpend(cost))
         {
@@ -535,7 +573,8 @@ public class TurretPlatformPlacer : MonoBehaviour
     {
         TurretPlatform platform = hoverPlatform;
         GameObject prefab = draggingPrefab;
-        if (platform == null || !platform.IsEmpty || prefab == null || IsTurretCapReached)
+        if (platform == null || !platform.IsEmpty || prefab == null || IsTurretCapReached
+            || IsOnCityRoad(platform.transform.position - Vector3.up * placeHeightOffset))
         {
             CancelPlace();
             return;
@@ -646,6 +685,7 @@ public class TurretPlatformPlacer : MonoBehaviour
         draggingPlatform = false;
         draggingTurret = false;
         canPlace = false;
+        PlacementBlockReason = null;
         pendingTurretCost = 0;
         pendingTurretSellPrice = 0;
         pendingTurretBuildTime = 0f;
@@ -1089,51 +1129,38 @@ public class TurretPlatformPlacer : MonoBehaviour
 
     int CountPlatforms()
     {
-        TurretPlatform[] platforms = FindObjectsByType<TurretPlatform>(
-            FindObjectsInactive.Exclude,
-            FindObjectsSortMode.None
-        );
-
-        int count = 0;
-        for (int i = 0; i < platforms.Length; i++)
-        {
-            TurretPlatform platform = platforms[i];
-            if (platform == null)
-                continue;
-
-            if (ghost != null && platform.transform.IsChildOf(ghost.transform))
-                continue;
-
-            if (platform.gameObject.name.Contains("미리보기"))
-                continue;
-
-            count++;
-        }
-
+        GetPlacementCounts(out int count, out _);
         return count;
     }
 
     int CountTurrets()
+    {
+        GetPlacementCounts(out _, out int count);
+        return count;
+    }
+
+    internal void GetPlacementCounts(out int platformCount, out int turretCount)
     {
         TurretPlatform[] platforms = FindObjectsByType<TurretPlatform>(
             FindObjectsInactive.Exclude,
             FindObjectsSortMode.None
         );
 
-        int count = 0;
+        platformCount = 0;
+        turretCount = 0;
         for (int i = 0; i < platforms.Length; i++)
         {
             TurretPlatform platform = platforms[i];
-            if (platform == null || platform.mountedTurret == null)
+            if (platform == null)
                 continue;
             if (ghost != null && platform.transform.IsChildOf(ghost.transform))
                 continue;
             if (platform.gameObject.name.Contains("미리보기"))
                 continue;
-            count++;
+            platformCount++;
+            if (platform.mountedTurret != null)
+                turretCount++;
         }
-
-        return count;
     }
 
     public bool CanAffordCost(int cost)
@@ -1232,32 +1259,45 @@ public class TurretPlatformPlacer : MonoBehaviour
 
     bool IsInsideBuildZone(Vector3 position, Quaternion rotation)
     {
-        var scene = gameObject.scene;
-        foreach (var root in scene.GetRootGameObjects())
-            if (root.GetComponentInChildren<TurretPlacementRules>() != null)
-                return true;
-        if (Physics.Raycast(position + Vector3.up * .3f, Vector3.down, out RaycastHit support, .8f, GetGroundMask(), QueryTriggerInteraction.Ignore)
-            && support.collider.GetComponent<TurretBuildSurface>() != null)
-            return true;
-        if (!requireBuildZone)
-            return true;
+        return IsInsideBuildZone(position, rotation, TurretPlacementRules.FindForScene(gameObject.scene));
+    }
 
-        if (buildZoneColliders.Count == 0)
+    internal bool AllowsPlatformTerrain(RaycastHit hit, TurretPlacementRules rules)
+    {
+        return TurretPlacementRules.Allows(hit, GetPlaceExtents(), rules)
+            && IsInsideBuildZone(hit.point + Vector3.up * placeHeightOffset, Quaternion.identity, rules);
+    }
+
+    internal CityTurretRoads CityRoads => cityRoads;
+
+    bool IsOnCityRoad(Vector3 ground)
+    {
+        return cityRoads?.Contains(ground) == true;
+    }
+
+    bool IsInsideBuildZone(Vector3 position, Quaternion rotation, TurretPlacementRules rules)
+    {
+        if (rules != null || !requireBuildZone)
+            return true;
+        if (!buildZonesCached)
             RefreshBuildZoneCache();
         if (buildZoneColliders.Count == 0)
+            return true;
+        if (Physics.Raycast(position + Vector3.up * .3f, Vector3.down, out RaycastHit support, .8f, GetGroundMask(), QueryTriggerInteraction.Ignore)
+            && support.collider.GetComponent<TurretBuildSurface>() != null)
             return true;
 
         Vector3 extents = GetPlaceExtents() * overlapPadding;
         extents.y = Mathf.Max(extents.y, 40f);
-        Collider[] hits = Physics.OverlapBox(
-            position,
-            extents,
-            rotation,
-            ~0,
-            QueryTriggerInteraction.Collide
-        );
+        int hitCount = Physics.OverlapBoxNonAlloc(position, extents, buildZoneHits, rotation, ~0, QueryTriggerInteraction.Collide);
+        Collider[] hits = buildZoneHits;
+        if (hitCount == hits.Length)
+        {
+            hits = Physics.OverlapBox(position, extents, rotation, ~0, QueryTriggerInteraction.Collide);
+            hitCount = hits.Length;
+        }
 
-        for (int i = 0; i < hits.Length; i++)
+        for (int i = 0; i < hitCount; i++)
         {
             Collider hit = hits[i];
             if (ghost != null && hit != null && hit.transform.IsChildOf(ghost.transform))
@@ -1312,6 +1352,7 @@ public class TurretPlatformPlacer : MonoBehaviour
                     CollectNamedBuildZones(roots[r].transform, buildZoneColliders);
             }
         }
+        buildZonesCached = true;
     }
 
     static void CollectNamedBuildZones(Transform node, List<Collider> list)
@@ -1456,7 +1497,7 @@ public class TurretPlatformPlacer : MonoBehaviour
         }
     }
 
-    int GetGroundMask()
+    internal int GetGroundMask()
     {
         return CombatCollision.GroundMaskOrOverride(groundMask);
     }
